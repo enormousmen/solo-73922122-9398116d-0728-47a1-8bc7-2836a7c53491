@@ -1,4 +1,4 @@
-# 值班调试台：双 worker 临时 DEBUG / 日志级别管理
+# 值班调试台：双 worker 临时 DEBUG / 日志级别管理 / 事件循环卡顿诊断
 
 值班排查时，让两个**相互独立的 Python worker 进程**（`worker1`、`worker2`，各跑同一个样例模块
 `worker_service/sample_module.py`）短时多记日志。一个 FastAPI 调试页可以：
@@ -7,7 +7,10 @@
 - 开启限时 **DEBUG**，并可多次**续开**（以新的绝对截止时间为准）；
 - DEBUG 期间收到的新常规级别先**挂起**，到期才应用；
 - **暂停 / 恢复**任一 worker 接收配置（管理端对该 worker 的拉取返回 503，模拟配置通道中断）；
-- 一键（或分别）**触发两边写样例日志**，网页查看每个进程的**实际级别、截止时间、挂起级别、连通状态和日志流**。
+- 一键（或分别）**触发两边写样例日志**，网页查看每个进程的**实际级别、截止时间、挂起级别、连通状态和日志流**；
+- **卡顿诊断**：在每张进程卡片上触发 3 秒**同步阻塞**或等长**异步等待**；事件循环连续
+  1 秒未推进即采集循环线程的真实 Python 调用栈，worker 主 HTTP 接口恢复前就能在调试页看到，
+  恢复后回填卡顿时长，每进程只留本次运行最近一次卡顿。
 
 ## 1. 快速开始（Docker Compose）
 
@@ -22,6 +25,8 @@ docker compose up --build -d
 | worker1 日志 | http://localhost:8001/local/logs?limit=200 | 样例模块环形缓冲日志 |
 | worker2 直连 | http://localhost:8002/local/state | 同上 |
 | worker2 日志 | http://localhost:8002/local/logs?limit=200 | 同上 |
+| worker1 旁路诊断 | http://localhost:9101/diag | 独立线程服务，循环阻塞时仍可响应 |
+| worker2 旁路诊断 | http://localhost:9102/diag | 同上 |
 
 停止：
 
@@ -48,7 +53,9 @@ python3 scripts/e2e_check.py
 ```
 
 覆盖：常规级别过滤、DEBUG 期间级别挂起与到期应用、暂停下发后断连到期、重连跳过已过期窗口、
-续开跨过原截止时刻、一键两边写日志、暂停相互独立。
+续开跨过原截止时刻、一键两边写日志、暂停相互独立、卡顿诊断（同步阻塞抓栈、异步等待/暂停不报、
+只留最近一次、进程隔离、失联未知）。本地多端口试跑时用 `WORKER1_DIAG_DIRECT` /
+`WORKER2_DIAG_DIRECT` 覆盖旁路诊断地址（默认 `http://127.0.0.1:9101` / `9102`）。
 
 ## 2. 推荐手工验收路径
 
@@ -68,6 +75,17 @@ python3 scripts/e2e_check.py
    （或 `docker compose down && docker compose up -d`，**不要加 `-v`**），
    刷新页面：管理端记录的截止时间与重启前完全一致，恢复下发后 worker 仍按该绝对时刻到期。
 8. 顶部“📝 两边同时写样例日志”：两张卡片都出现新的 `[sample #… via=web-console]` 日志。
+9. **卡顿诊断（同步阻塞）**：在 worker1 卡片点“🐢 触发 3 秒同步阻塞”。约 1 秒后徽章变红
+   “卡顿中…”，面板显示已卡时长与完整调用栈（栈顶为 `diagnostics.py → synchronous_block →
+   time.sleep`）；此时直连 `http://localhost:8001/healthz` 会超时，而
+   `http://localhost:9101/diag` 始终秒回。约 3 秒后徽章变“最近一次卡顿（已恢复）”，
+   恢复时刻与卡顿时长（约 3.1 秒）回填，栈保留可查。
+10. **卡顿诊断（异步等待 / 不报卡顿）**：点“💤 触发 3 秒异步等待”，请求约 3 秒正常返回，
+    徽章不会出现“卡顿中”，最近一次卡顿记录不变。再点“暂停接收配置”等 3 秒，同样不报卡顿。
+11. **进程隔离与重启语义**：对 worker1 触发同步阻塞期间，worker2 卡片诊断仍显示“循环正常”且
+    推进时间持续更新；`docker compose restart worker1` 后，worker1 卡顿面板回到“循环正常”，
+    重启前的旧栈不再出现。把管理端的 `WORKER2_DIAG_URL` 改错（或停掉 worker2），
+    worker2 徽章显示“诊断失联 · 未知”，不展示陈旧栈。
 
 ## 3. 设计与关键语义
 
@@ -115,6 +133,30 @@ worker 每 1 秒（compose 中 `POLL_INTERVAL=1.0`）GET `http://admin:8000/conf
 - 后台心跳每 5 秒写一条 DEBUG 明细、每 15 秒写一条 INFO 进展，开启 DEBUG 后日志面板会自动滚动。
 - 写样例接口返回每一级别是 `emitted` 还是 `suppressed`，可直接核对级别是否真的生效。
 
+### 3.4 卡顿诊断（`worker_service/diagnostics.py`）
+
+- **心跳与判定**：事件循环内有一个 0.1 秒周期的心跳任务，每次被调度就刷新“循环最近推进时间”；
+  独立的守护监控线程每 0.1 秒检查一次，发现循环连续 **1 秒**没有推进即判定卡顿，并用
+  `sys._current_frames()` 采集**循环线程当前真实的 Python 调用栈**（含文件名、行号、函数、源码行），
+  卡顿期间每 0.5 秒刷新一次栈。
+- **为什么需要旁路端口**：同步阻塞（如 `time.sleep`）会卡住整个事件循环，worker 主 HTTP 端口
+  （8000）在这 3 秒内无响应。诊断 HTTP 服务跑在**独立守护线程**上（容器内 9101/9102，
+  stdlib `ThreadingHTTPServer`，零新增第三方依赖），监控线程与它都不依赖事件循环，因此
+  调试页在主接口恢复前就能拿到 `stalling` 状态与调用栈。
+- **恢复与保留**：循环恢复推进的瞬间状态转 `recovered`，按 `恢复时刻 − 卡顿前最后推进时刻`
+  回填完整卡顿时长。卡顿记录**纯内存**保存，每个进程只保留本次运行的**最近一次**；
+  进程重启后监控对象重建，旧栈不可能被报成当前卡顿（worker 持久化文件不含任何卡顿数据）。
+- **两种触发**：
+  - `POST /local/diagnose/block` → `time.sleep(3)` 同步阻塞，循环停摆，必报卡顿，栈顶停在
+    `diagnostics.py` 的 `synchronous_block`；
+  - `POST /local/diagnose/await` → `await asyncio.sleep(3)` 异步等待，循环仍在调度其它任务，
+    心跳照常，**不报卡顿**。
+- **不报卡顿的场景**：异步等待期间循环健康；“暂停接收配置”只影响配置轮询（管理端 503），
+  心跳与监控均不受影响。两个 worker 的监控/旁路服务完全独立，一个进程阻塞时另一个照常刷新。
+- **诊断失联**：管理端 `/api/diagnosis` 聚合各 worker 旁路端口，连不上时该 worker 返回
+  `diag=null` + `diag_error`，前端明确显示“诊断失联 · 未知”，绝不展示陈旧数据冒充当前状态。
+  该接口与 `/api/overview` 刻意分开：后者在 worker 主端口超时时会被拖慢，旁路聚合始终快速返回。
+
 ## 4. HTTP API 摘要
 
 管理端（http://localhost:8000）：
@@ -131,6 +173,9 @@ POST /api/workers/{id}/pause
 POST /api/workers/{id}/resume
 POST /api/workers/{id}/sample-logs
 POST /api/sample-logs/write-all
+POST /api/workers/{id}/diagnose/block    {"seconds":3} 同步阻塞（报卡顿）
+POST /api/workers/{id}/diagnose/await    {"seconds":3} 异步等待（不报卡顿）
+GET  /api/diagnosis                       旁路端口聚合卡顿状态/调用栈（失联标未知）
 GET  /api/workers/{id}/logs?limit=200[&after_id=N]
 GET  /config/{id}                       worker 轮询用；paused 时 503
 ```
@@ -139,9 +184,19 @@ worker 本地（compose 网络内 `:8000`，宿主机 `8001/8002`）：
 
 ```text
 GET  /healthz
-GET  /local/state
+GET  /local/state                       含内嵌 stall_diagnosis 快照
 GET  /local/logs?limit=200&after_id=0&level=DEBUG,INFO
 POST /local/write-sample
+POST /local/diagnose/block              3 秒同步阻塞（请求自身也会被卡住约 3 秒）
+POST /local/diagnose/await              3 秒异步等待（正常返回，不报卡顿）
+GET  /local/diagnosis                   主端口诊断快照（循环阻塞时同样无响应，属预期）
+```
+
+worker 旁路诊断端口（独立线程，compose 网络内 `:9101/:9102`，宿主机同号）：
+
+```text
+GET  /diag                              卡顿状态 + 最近一次卡顿（含完整调用栈），循环阻塞时仍可响应
+GET  /healthz
 ```
 
 ## 5. 已实现功能（对照需求）
@@ -158,22 +213,29 @@ POST /local/write-sample
 - [x] 网页按 worker 暂停 / 恢复配置接收（管理端 `/config` 返回 503），两个 worker 相互独立。
 - [x] 网页分别或一键两边写样例日志；查看实际级别、倒计时、本地/管理端两份截止时间、
       最近成功轮询、连续失败、错误信息与彩色日志流（自动刷新、级别过滤、清空显示）。
-- [x] Dockerfile + docker-compose.yml（admin/worker1/worker2 + 3 个命名卷 + 健康检查）。
+- [x] 每张进程卡片带**卡顿诊断**：网页触发 3 秒同步阻塞或等长异步等待；循环连续 1 秒未推进即
+      采集循环线程真实 Python 调用栈，经独立旁路端口在主 HTTP 恢复前可见，恢复后回填时长；
+      每进程只留本次运行最近一次卡顿；异步等待/暂停接收不报卡顿；进程间互不影响；
+      诊断失联显示“未知”；进程重启后旧栈不会报成当前卡顿。
+- [x] Dockerfile + docker-compose.yml（admin/worker1/worker2 + 3 个命名卷 + 健康检查
+      + worker 旁路诊断端口 9101/9102 映射）。
 - [x] 零第三方依赖的端到端自检脚本 `scripts/e2e_check.py`。
 
-## 6. 实测结果（2026-11-25，UTC）
+## 6. 实测结果
 
-**关于执行环境的如实说明**：本次编码环境中没有 docker CLI / daemon（`docker: command not found`，
+### 6.0 执行环境说明（2026-11-25 初版 / 2026-11-26 卡顿诊断增量，UTC）
+
+两个工作日的编码环境中都没有 docker CLI / daemon（`docker: command not found`，
 无 `/var/run/docker.sock`），因此**未能在本机字面执行 `docker compose up --build`**。
-作为替代，使用 Python 3.11 venv 按 `docker-compose.yml` 中完全相同的 uvicorn 入口
-（`admin_service.main:app` / `worker_service.main:app`）和环境变量，在 `127.0.0.1`
-的 8500/8501/8502 端口实跑了三个进程，并把管理端数据目录、worker 数据目录指到临时目录，
-对真实 HTTP 接口和真实网页 JS 做了验证。`requirements.txt` 中的版本已在该 venv 实际安装运行；
-compose YAML 已通过解析与不变量检查（服务、端口、卷、Dockerfile `COPY common` 均一致）。
+作为替代，使用 Python 3.11 venv（按 `requirements.txt` 精确版本安装）按 `docker-compose.yml`
+中完全相同的 uvicorn 入口（`admin_service.main:app` / `worker_service.main:app`）和环境变量，
+在 `127.0.0.1` 的多组高端口实跑了三个（及多组）进程，并把管理端数据目录、worker 数据目录
+指到临时目录，对真实 HTTP 接口和真实网页 JS 做了验证。compose YAML 已通过解析与不变量检查
+（服务、端口——含 9101/9102 旁路诊断、卷、Dockerfile `COPY common` 均一致）。
 
-### 6.1 端到端场景自检：`33 passed, 0 failed`
+### 6.1 端到端场景自检：`48 passed, 0 failed`（2026-11-26，含 33 项既有回归 + 15 项卡顿诊断）
 
-最终一轮完整输出存档于试跑环境，关键结果：
+既有 33 项在新代码上零回归（关键结果与初版一致，摘录）：
 
 - 常规级别 WARNING：写样例返回 `emitted=['WARNING','ERROR']`、`suppressed=['DEBUG','INFO']`。
 - DEBUG 中下发 ERROR：实际级别保持 DEBUG，`pending=ERROR rev=4`；8 秒窗口到期后 6.0s 内
@@ -186,13 +248,18 @@ compose YAML 已通过解析与不变量检查（服务、端口、卷、Dockerf
 - 一键两边写样例：两个 worker 均无错误，日志都能查到 `via=web-console`。
 - 暂停 worker2 时：`/config/worker2=503`，而 `/config/worker1=200`，互不影响。
 
-### 6.2 网页前端 jsdom 冒烟：`15 passed, 0 failed`
+### 6.2 网页前端 jsdom 冒烟（2026-11-26 增量后 `18 passed, 0 failed`；初版 15 项）
 
 环境中没有无头浏览器，因此安装 jsdom 加载真实 `index.html` + `app.js`，
-把 fetch 指向真实运行的管理服务，验证：两张卡片渲染、实际级别徽章、通道状态、
+把 fetch 指向真实运行的管理服务。初版 15 项验证：两张卡片渲染、实际级别徽章、通道状态、
 日志面板渲染 40+ 行、点“写样例日志”出现序号与 emitted/suppressed、样例日志进入面板、
 网页下发 WARNING 后徽章跟随、暂停/恢复按钮文案与 503 徽章、DEBUG 倒计时显示“1 分 59 秒”、
 全程无 JS 运行时错误 / 未处理 Promise 异常。
+
+2026-11-26 新增的卡顿诊断冒烟项：两张卡片各渲染诊断面板与两个触发按钮、同步阻塞后徽章
+实时变“卡顿中…”且面板出现含 `synchronous_block/time.sleep` 的真实栈、元信息实时显示已卡时长、
+恢复后徽章转“最近一次卡顿（已恢复）”并回填时长与恢复时刻、异步等待不误报、
+模拟 `/api/diagnosis` 故障时显示“诊断失联 · 未知”且隐藏陈旧栈、恢复连接后自动回正。
 
 ### 6.3 管理服务重启沿用原截止时间：PASS
 
@@ -217,6 +284,29 @@ uvicorn 进程**（等价于容器重启后新进程读命名卷），`/api/over
 - “暂停期间把级别改成 ERROR，2.2 秒内 worker 仍为 INFO；恢复后秒级变 ERROR”：PASS。
 - `GET /`、`/static/styles.css`、`/static/app.js`、`/healthz` 均为 200 且 Content-Type 正确。
 
+### 6.6 卡顿诊断实测（2026-11-26，UTC）
+
+在真实 uvicorn 三进程拓扑上实测（另跑两轮独立脚本，共 12 + 18 条断言全过，并固化进 e2e 第 7 节）：
+
+- **同步阻塞时序**：触发后 **t+1.01s** 旁路诊断即报 `stalling`（阈值 1.0s + 0.1s 检查周期），
+  同期 worker 主端口 `/healthz` 短超时探测无响应；旁路 `GET /diag` 在整个阻塞期间始终秒回，
+  管理端 `/api/diagnosis` 在主接口恢复前就能给出卡顿。约 3 秒后转 `recovered`，
+  实测回填 `stall_seconds≈3.1s`，`recovered_at` 已回填。
+- **调用栈真实性**：栈帧自 uvicorn/starlette 路由一路到
+  `worker_service/main.py: diagnose_block → synchronous_block`、
+  `worker_service/diagnostics.py: time.sleep(...)`，文件/行号/函数/源码行齐全。
+- **监控对真实卡顿也有效**：未人为触发阻塞的 worker2 被抓到一次 1.552s 的自然卡顿，
+  栈顶停在配置轮询 `state.persist() → os.replace` 同步文件 I/O——证明不是只对演示函数有效。
+- **异步等待不报**：`await asyncio.sleep(3)` 请求 3.01s 正常返回，轮询全程无 `stalling`，
+  最近一次卡顿记录保持不变。
+- **暂停不报**：暂停接收配置 3.2 秒（`/config` 实测 503），`loop_healthy=true`、无新卡顿。
+- **只留最近一次**：连续两次同步阻塞，第二次的 `detected_at` 覆盖第一次，快照里始终只有单条记录。
+- **进程隔离**：worker1 阻塞期间，worker2 旁路诊断可连通、`last_loop_progress_at` 持续推进。
+- **重启语义**：用独立数据目录/端口新起的 worker 进程，启动即 `healthy`、`stall=null`，
+  旧进程的栈不会出现（卡顿状态纯内存，不写持久化文件）。
+- **诊断失联**：把管理端 `WORKER2_DIAG_URL` 指到无监听端口，`/api/diagnosis` 仍 200，
+  worker2 条目为 `diag=null` + `diag_error=ConnectError`，前端显示“诊断失联 · 未知”。
+
 ## 7. 未完成项 / 已知限制
 
 1. **未在本环境真正执行 `docker compose up --build`**（无 Docker）。Docker 镜像构建、
@@ -224,11 +314,16 @@ uvicorn 进程**（等价于容器重启后新进程读命名卷），`/api/over
    已用相同入口/环境的本地多进程 + compose 静态校验最大程度替代，首次在有 Docker 的机器上
    建议先跑一次 `docker compose up --build` 与 `scripts/e2e_check.py`。
 2. **未做真实浏览器视觉/点击验证与截图**；前端经 jsdom 对接真实后端验证，未做像素级 UI 走查。
-3. 调试页/API **没有鉴权、登录与 HTTPS**，定位是内网值班临时工具；端口 8000/8001/8002
-   直接暴露在宿主网卡上，如需跨网段使用请放到反向代理/VPN 后并加鉴权。
+3. 调试页/API **没有鉴权、登录与 HTTPS**，定位是内网值班临时工具；端口 8000/8001/8002 与
+   旁路诊断 9101/9102 直接暴露在宿主网卡上，如需跨网段使用请放到反向代理/VPN 后并加鉴权。
 4. “暂停接收配置”是**管理端应用层不下发配置（503）**来模拟断连，并未调用
    `docker network disconnect`；真实网络中断 / 管理进程宕机场景由 6.4 的 dead-ADMIN_URL 测试覆盖。
 5. 网页日志来自各进程内最近 1000 条环形缓冲；长期归档依赖 stdout 被 Docker
    日志驱动收集，未接 ELK/Loki 等中心日志。
 6. 目前只内置两个固定 worker（`WORKER_IDS` / compose 服务）；新增进程需要同时加服务定义与
-   `WORKER{n}_URL` 环境变量，尚未做动态注册。
+   `WORKER{n}_URL` / `WORKER{n}_DIAG_URL` 环境变量，尚未做动态注册。
+7. 卡顿诊断针对 **asyncio 事件循环线程**（uvicorn 单 worker 进程模型）：监控的是循环是否持续
+   被调度，纯 CPU 密集型同步代码与同步 I/O 阻塞都能抓到栈；但其它线程池里的阻塞不会让循环
+   停摆，因此不在本诊断范围内。旁路诊断服务是明文 stdlib HTTP、无鉴权，仅适合内网。
+8. 卡顿判定阈值（1 秒）、检查/心跳周期（0.1 秒）、演示等待时长（3 秒）目前是
+   `worker_service/diagnostics.py` 中的模块常量，未做成环境变量或网页可配项。

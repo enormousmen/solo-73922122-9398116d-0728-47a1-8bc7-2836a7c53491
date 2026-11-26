@@ -11,6 +11,8 @@ services:
       WORKER_IDS: worker1,worker2
       WORKER1_URL: http://worker1:8000
       WORKER2_URL: http://worker2:8000
+      WORKER1_DIAG_URL: http://worker1:9101
+      WORKER2_DIAG_URL: http://worker2:9102
     ports:
       - "8000:8000"
     volumes:
@@ -34,8 +36,10 @@ services:
       ADMIN_URL: http://admin:8000
       WORKER_DATA_DIR: /data/worker1
       POLL_INTERVAL: "1.0"
+      DIAG_PORT: "9101"
     ports:
       - "8001:8000"
+      - "9101:9101"
     volumes:
       - worker1-data:/data/worker1
     depends_on:
@@ -54,8 +58,10 @@ services:
       ADMIN_URL: http://admin:8000
       WORKER_DATA_DIR: /data/worker2
       POLL_INTERVAL: "1.0"
+      DIAG_PORT: "9102"
     ports:
       - "8002:8000"
+      - "9102:9102"
     volumes:
       - worker2-data:/data/worker2
     depends_on:

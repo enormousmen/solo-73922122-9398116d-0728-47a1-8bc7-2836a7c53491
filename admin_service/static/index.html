@@ -10,7 +10,7 @@
   <header class="topbar">
     <div class="title">
       <h1>🛠️ 值班调试台</h1>
-      <p class="subtitle">两个独立 worker 进程 · 常规日志级别调整 · 限时 DEBUG / 续开 / 断连到期</p>
+      <p class="subtitle">两个独立 worker 进程 · 常规日志级别调整 · 限时 DEBUG / 续开 / 断连到期 · 事件循环卡顿诊断与调用栈采集</p>
     </div>
     <div class="top-actions">
       <div class="clock" id="serverClock">服务器时间 --:--:--</div>
@@ -48,10 +48,15 @@ POST /api/workers/{id}/debug/cancel
 POST /api/workers/{id}/pause | /resume
 POST /api/workers/{id}/sample-logs
 POST /api/sample-logs/write-all
+POST /api/workers/{id}/diagnose/block     {"seconds":3} 同步阻塞(报卡顿)
+POST /api/workers/{id}/diagnose/await     {"seconds":3} 异步等待(不报卡顿)
+GET  /api/diagnosis                        旁路端口聚合卡顿状态/调用栈
 GET  /api/workers/{id}/logs?limit=200
 GET  /config/{id}                            (worker 轮询；暂停时 503)
 GET  http://localhost:8001/local/state       (直连 worker1)
-GET  http://localhost:8002/local/state       (直连 worker2)</pre>
+GET  http://localhost:8002/local/state       (直连 worker2)
+GET  http://localhost:9101/diag              (worker1 旁路诊断，阻塞时仍可连)
+GET  http://localhost:9102/diag              (worker2 旁路诊断，阻塞时仍可连)</pre>
           <p class="hint">端到端场景脚本：<code>python scripts/e2e_check.py</code>（可用环境变量覆盖地址）。</p>
         </div>
       </div>

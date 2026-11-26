@@ -115,6 +115,61 @@ def resume(wid):
     return request("POST", f"{ADMIN}/api/workers/{wid}/resume")
 
 
+def worker_diag(base: str):
+    """从 worker 主地址推导旁路诊断地址：同主机，端口取 DIAG_DIRECT 映射。
+
+    compose 暴露 9101/9102；本地多端口试跑通过 WORKER{1,2}_DIAG_DIRECT 覆盖。
+    """
+    mapping = {
+        W1: os.getenv("WORKER1_DIAG_DIRECT", "http://127.0.0.1:9101"),
+        W2: os.getenv("WORKER2_DIAG_DIRECT", "http://127.0.0.1:9102"),
+    }
+    return mapping.get(base, base)
+
+
+def diag_snapshot(base: str):
+    code, data = request("GET", f"{worker_diag(base)}/diag", timeout=3)
+    assert code == 200, f"diag http {code}: {data}"
+    return data
+
+
+def admin_diagnosis():
+    code, data = request("GET", f"{ADMIN}/api/diagnosis", timeout=5)
+    assert code == 200, f"api/diagnosis http {code}"
+    return data
+
+
+def trigger_diag(wid: str, mode: str, seconds: float = 3.0):
+    return request(
+        "POST",
+        f"{ADMIN}/api/workers/{wid}/diagnose/{mode}",
+        {"seconds": seconds},
+        timeout=10,
+    )
+
+
+def wait_diag(base: str, status: str, timeout: float = 8.0):
+    end = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < end:
+        d = diag_snapshot(base)
+        last = d["stall"]["status"] if d["stall"] else "healthy"
+        if last == status:
+            return d
+        time.sleep(0.15)
+    raise AssertionError(f"等待 diag={status} 超时，最后={last}")
+
+
+def short_probe(url: str, timeout: float = 0.7):
+    """短超时探测：成功返回状态码；超时/连接失败返回 None（不抛异常）。"""
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status
+    except Exception:  # noqa: BLE001 - 探测场景：任何失败都视为无响应
+        return None
+
+
 def worker_logs(base, limit=1000):
     code, data = request("GET", f"{base}/local/logs?limit={limit}")
     assert code == 200
@@ -292,6 +347,110 @@ def main() -> int:
         check("worker1 /config=200 且仍有配置", c1 == 200 and cfg1.get("worker_id") == "worker1")
         resume("worker2")
         time.sleep(1.0)
+
+        # ---------------------------------------- 7. 事件循环卡顿诊断
+        log("== 7. 卡顿诊断：同步阻塞抓栈 / 异步等待不报 / 暂停不报 / 只留最近一次 / 进程隔离 ==")
+        import threading as _threading
+
+        # 7.0 初始：旁路诊断可达，循环健康（允许保留历史 recovered 记录，e2e 可重复运行）
+        d0 = diag_snapshot(W1)
+        baseline_detected = (d0.get("stall") or {}).get("detected_at")
+        check("worker1 旁路诊断可达且循环健康、监控线程存活",
+              d0["loop_healthy"] is True and d0["stall_open"] is False
+              and d0["monitor_thread_alive"] is True,
+              f"threshold={d0['threshold_seconds']}s baseline={baseline_detected}")
+
+        # 7.1 同步阻塞：管理端聚合先于 worker 主接口恢复给出 stalling + 真实调用栈
+        def _fire_block(wid, holder, secs=3.0):
+            holder["r"] = trigger_diag(wid, "block", secs)
+
+        holder: dict = {}
+        th = _threading.Thread(target=_fire_block, args=("worker1", holder), daemon=True)
+        th.start()
+        stalling = wait_diag(W1, "stalling", timeout=6)
+        check("同步阻塞约 1 秒后旁路诊断报 stalling", stalling["stall"]["status"] == "stalling",
+              f"已卡 {stalling['stall']['stall_seconds']}s")
+        check("卡顿中拿到循环线程真实 Python 调用栈",
+              bool(stalling["stall"]["stack_text"])
+              and "synchronous_block" in stalling["stall"]["stack_text"]
+              and "time.sleep" in stalling["stall"]["stack_text"])
+        check("卡顿记录含起点/检测时刻/阈值",
+              stalling["stall"]["started_at"] and stalling["stall"]["detected_at"]
+              and stalling["stall"]["threshold_seconds"] == 1.0)
+        # 阻塞期间 worker 主 HTTP 接口确实无响应（短超时探测）
+        t_probe = time.monotonic()
+        probe_code = short_probe(f"{W1}/healthz", timeout=0.7)
+        probe_dt = time.monotonic() - t_probe
+        check("阻塞期间 worker 主接口无响应（超时/连接失败）",
+              probe_code is None or probe_code != 200, f"code={probe_code} dt={probe_dt:.2f}s")
+        # 管理端 /api/diagnosis 同一时刻也能看到（走旁路，不被主端口拖累）
+        ov = admin_diagnosis()
+        w1diag = next(w for w in ov["workers"] if w["id"] == "worker1")
+        check("管理端 /api/diagnosis 在主接口恢复前给出卡顿",
+              w1diag["diag_error"] is None and w1diag["diag"]["stall"]["status"] == "stalling")
+        th.join(timeout=10)
+
+        recovered = wait_diag(W1, "recovered", timeout=8)
+        check("循环恢复后状态转 recovered 并回填时长",
+              recovered["stall"]["status"] == "recovered"
+              and recovered["stall"]["recovered_at"] is not None
+              and 2.8 <= recovered["stall"]["stall_seconds"] <= 4.0,
+              f"stall_seconds={recovered['stall']['stall_seconds']}")
+        first_detected = recovered["stall"]["detected_at"]
+
+        # 7.2 只保留本次运行最近一次卡顿：再触发一次，记录被覆盖
+        holder2: dict = {}
+        th2 = _threading.Thread(target=_fire_block, args=("worker1", holder2), daemon=True)
+        th2.start()
+        wait_diag(W1, "stalling", timeout=6)
+        th2.join(timeout=10)
+        rec2 = wait_diag(W1, "recovered", timeout=8)
+        check("第二次卡顿覆盖第一次（每个进程只留最近一次）",
+              rec2["stall"]["detected_at"] != first_detected
+              and "synchronous_block" in rec2["stall"]["stack_text"],
+              f"{first_detected} -> {rec2['stall']['detected_at']}")
+
+        # 7.3 异步等待等长 3 秒：请求正常返回，且全程不报卡顿
+        t0 = time.monotonic()
+        code, aw = trigger_diag("worker1", "await", 3.0)
+        dt = time.monotonic() - t0
+        check("异步等待请求 3 秒后正常返回（未被阻塞）", code == 200 and 2.7 <= dt <= 4.5,
+              f"code={code} dt={dt:.2f}s")
+        d_await = diag_snapshot(W1)
+        check("异步等待未产生新卡顿（仍为上一条 recovered，无 stalling）",
+              d_await["stall_open"] is False and d_await["stall"]["status"] == "recovered"
+              and d_await["stall"]["detected_at"] == rec2["stall"]["detected_at"])
+
+        # 7.4 暂停接收配置不报卡顿
+        pause("worker1")
+        time.sleep(3.2)
+        d_paused = diag_snapshot(W1)
+        check("暂停接收配置 3 秒不报卡顿（循环健康、无新 stalling）",
+              d_paused["loop_healthy"] is True and d_paused["stall_open"] is False
+              and d_paused["stall"]["detected_at"] == rec2["stall"]["detected_at"])
+        resume("worker1")
+
+        # 7.5 进程隔离：worker1 阻塞期间 worker2 诊断照常刷新
+        prog2_before = diag_snapshot(W2)["last_loop_progress_at"]
+        holder3: dict = {}
+        th3 = _threading.Thread(target=_fire_block, args=("worker1", holder3), daemon=True)
+        th3.start()
+        time.sleep(1.6)  # worker1 处于 stalling
+        d1_mid = diag_snapshot(W1)
+        d2_mid = diag_snapshot(W2)
+        check("worker1 卡顿时 worker2 旁路诊断照常且循环在推进",
+              d1_mid["stall"]["status"] == "stalling"
+              and (d2_mid["stall"] is None or d2_mid["stall"]["status"] in ("healthy", "recovered"))
+              and d2_mid["last_loop_progress_at"] != prog2_before)
+        th3.join(timeout=10)
+        wait_diag(W1, "recovered", timeout=8)
+
+        # 7.6 管理端聚合的容错：worker2 始终有独立条目，互不串数据
+        ov2 = admin_diagnosis()
+        ids = sorted(w["id"] for w in ov2["workers"])
+        check("/api/diagnosis 始终返回两个 worker 的独立条目", ids == ["worker1", "worker2"])
+        for w in ov2["workers"]:
+            check(f"{w['id']} 诊断条目可连通（无 diag_error）", w["diag_error"] is None)
 
     except Exception as exc:  # noqa: BLE001
         check("场景执行", False, f"{type(exc).__name__}: {exc}")

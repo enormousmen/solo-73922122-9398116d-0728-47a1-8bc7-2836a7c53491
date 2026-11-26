@@ -5,8 +5,10 @@ const LEVELS = ["DEBUG", "INFO", "WARNING", "ERROR"];
 const state = {
   workerIds: [],
   overview: null,
+  diagnosis: null, // /api/diagnosis 聚合结果（旁路端口，独立轮询）
   serverOffsetMs: 0,
   logs: {}, // wid -> { items: [], lastId: 0, auto: true, filter: "ALL", error: null }
+  stallBusy: {}, // wid -> true 表示已触发诊断、等待首个状态变化，避免连点
 };
 
 const $cards = document.getElementById("cards");
@@ -104,6 +106,24 @@ function cardShell(wid) {
         <span class="v" id="error-${wid}">—</span></div>
     </div>
 
+    <div class="stall-box">
+      <div class="stall-head">
+        <strong>🩺 卡顿诊断</strong>
+        <span class="badge" id="stallBadge-${wid}">检测中…</span>
+      </div>
+      <div class="ctrl-row stall-actions">
+        <button class="btn btn-danger-ghost" data-act="diag-block">🐢 触发 3 秒同步阻塞</button>
+        <button class="btn btn-ghost" data-act="diag-await">💤 触发 3 秒异步等待</button>
+        <span class="action-msg" id="stallMsg-${wid}"></span>
+      </div>
+      <div class="stall-meta" id="stallMeta-${wid}">—</div>
+      <pre class="stall-stack" id="stallStack-${wid}" hidden></pre>
+      <div class="stall-hint">
+        同步阻塞会卡住事件循环（约 1 秒后抓到循环线程调用栈，恢复后回填时长）；
+        异步等待与“暂停接收配置”不会报卡顿。诊断走 worker 旁路端口，主接口恢复前即可见。
+      </div>
+    </div>
+
     <div class="controls">
       <div class="ctrl-row">
         <label>常规级别</label>
@@ -160,6 +180,7 @@ function ensureCard(wid) {
   $cards.appendChild(card);
 
   state.logs[wid] = { items: [], lastId: 0, auto: true, filter: "ALL", error: null, initialized: false };
+  state.stallBusy[wid] = false;
 
   card.addEventListener("click", (ev) => onCardClick(ev, wid));
   card.querySelector(`#logFilter-${wid}`).addEventListener("change", (ev) => {
@@ -192,6 +213,34 @@ async function onCardClick(ev, wid) {
   if (act === "clear-logs") {
     state.logs[wid].items = [];
     renderLogs(wid);
+    return;
+  }
+
+  if (act === "diag-block" || act === "diag-await") {
+    if (state.stallBusy[wid]) return;
+    state.stallBusy[wid] = true;
+    btn.disabled = true;
+    const mode = act === "diag-block" ? "block" : "await";
+    const stallMsg = document.getElementById(`stallMsg-${wid}`);
+    stallMsg.className = "action-msg ok";
+    stallMsg.textContent = mode === "block" ? "已触发同步阻塞，等待旁路诊断抓栈…" : "已触发异步等待…";
+    try {
+      // 阻塞模式下该请求会被 worker 卡住约 3 秒，失败（超时/502）也属预期，
+      // 真实状态由独立轮询的 /api/diagnosis 旁路数据呈现
+      await api(`/api/workers/${wid}/diagnose/${mode}`, { method: "POST", body: { seconds: 3 } });
+    } catch (err) {
+      if (mode === "block") {
+        stallMsg.textContent = "触发请求随循环阻塞（预期），请看旁路诊断状态";
+      } else {
+        stallMsg.className = "action-msg err";
+        stallMsg.textContent = "异步等待触发失败：" + err.message;
+      }
+    }
+    await refreshDiagnosis();
+    setTimeout(() => {
+      state.stallBusy[wid] = false;
+      btn.disabled = false;
+    }, mode === "block" ? 3500 : 100);
     return;
   }
 
@@ -382,6 +431,86 @@ function updateCard(w) {
   if (document.activeElement !== sel && live) sel.value = live.regular_level;
 }
 
+// ------------------------------------------------------------ 卡顿诊断（旁路端口，独立轮询）
+async function refreshDiagnosis() {
+  let data;
+  try {
+    data = await api("/api/diagnosis");
+  } catch (err) {
+    // 管理端本身不可达：标记未知，不沿用上一次数据
+    state.diagnosis = { workers: state.workerIds.map((id) => ({ id, diag: null, diag_error: err.message })) };
+    state.workerIds.forEach((wid) => updateStallPanel(wid));
+    return;
+  }
+  state.diagnosis = data;
+  data.workers.forEach((entry) => updateStallPanel(entry.id));
+}
+
+function updateStallPanel(wid) {
+  const badge = document.getElementById(`stallBadge-${wid}`);
+  const meta = document.getElementById(`stallMeta-${wid}`);
+  const stackEl = document.getElementById(`stallStack-${wid}`);
+  if (!badge || !meta || !stackEl) return;
+
+  const entry = state.diagnosis && state.diagnosis.workers.find((x) => x.id === wid);
+  if (!entry || !entry.diag) {
+    // 诊断失联：明确显示未知，绝不把旧栈报成当前卡顿
+    badge.className = "badge err";
+    badge.textContent = "诊断失联 · 未知";
+    meta.className = "stall-meta error-text";
+    meta.textContent = entry && entry.diag_error ? `无法连接旁路诊断端口：${entry.diag_error}` : "诊断数据未知";
+    stackEl.hidden = true;
+    stackEl.textContent = "";
+    return;
+  }
+
+  const diag = entry.diag;
+  const stall = diag.stall;
+  if (!stall) {
+    badge.className = "badge ok";
+    badge.textContent = "循环正常";
+    meta.className = "stall-meta";
+    meta.textContent =
+      `未检测到卡顿（阈值 ${diag.threshold_seconds}s）；` +
+      `循环最近推进 ${shortTime(diag.last_loop_progress_at)} UTC`;
+    stackEl.hidden = true;
+    stackEl.textContent = "";
+    return;
+  }
+
+  if (stall.status === "stalling") {
+    badge.className = "badge err";
+    badge.textContent = "卡顿中…";
+  } else {
+    badge.className = "badge warn";
+    badge.textContent = "最近一次卡顿（已恢复）";
+  }
+
+  const lines = [
+    `状态：${stall.status === "stalling" ? "事件循环卡顿中（HTTP 接口可能无响应）" : "已恢复"}`,
+    `已卡时长：${stall.stall_seconds.toFixed(2)} 秒（阈值 ${stall.threshold_seconds}s）`,
+    `卡顿起点：${fullTime(stall.started_at)}`,
+    `检测时刻：${fullTime(stall.detected_at)}`,
+    stall.recovered_at ? `恢复时刻：${fullTime(stall.recovered_at)}` : "恢复时刻：尚未恢复",
+    `栈采集于：${fullTime(stall.stack_captured_at)}（线程 ${stall.loop_thread_name || ""}#${stall.loop_thread_ident || "?"}）`,
+  ];
+  meta.className = "stall-meta";
+  meta.innerHTML = "";
+  lines.forEach((text) => {
+    const div = document.createElement("div");
+    div.textContent = text;
+    meta.appendChild(div);
+  });
+
+  if (stall.stack_text) {
+    stackEl.hidden = false;
+    stackEl.textContent = stall.stack_text;
+  } else {
+    stackEl.hidden = true;
+    stackEl.textContent = "";
+  }
+}
+
 // ------------------------------------------------------------ 日志
 async function loadLogs(wid, force = false) {
   const ls = state.logs[wid];
@@ -456,3 +585,6 @@ setInterval(() => {
 refreshOverview();
 setInterval(refreshOverview, 1000);
 setInterval(() => state.workerIds.forEach((id) => loadLogs(id)), 2000);
+// 卡顿诊断独立高频轮询：即使 worker 主端口阻塞，旁路端口仍能快速返回
+refreshDiagnosis();
+setInterval(refreshDiagnosis, 500);

@@ -32,6 +32,15 @@ def worker_base_url(worker_id: str) -> str:
     return os.getenv(env_key, f"http://{worker_id}:8000").rstrip("/")
 
 
+def worker_diag_url(worker_id: str) -> str:
+    """旁路诊断端口地址（独立线程服务，worker 事件循环阻塞时仍可响应）。"""
+    env_key = (
+        "".join(ch.upper() if ch.isalnum() else "_" for ch in worker_id) + "_DIAG_URL"
+    )
+    default = f"http://{worker_id}:9101"
+    return os.getenv(env_key, default).rstrip("/")
+
+
 store = ConfigStore(DATA_DIR, WORKER_IDS)
 
 
@@ -66,6 +75,10 @@ class LevelBody(BaseModel):
 
 class DebugBody(BaseModel):
     seconds: float = Field(..., gt=0, le=7 * 24 * 3600)
+
+
+class DiagnoseBody(BaseModel):
+    seconds: float = Field(default=3.0, gt=0, le=30.0)
 
 
 # ---------------------------------------------------------------- 给 worker 的配置下发接口
@@ -185,6 +198,59 @@ async def get_logs(
     if error:
         return {"worker_id": worker_id, "logs": [], "error": error}
     return data
+
+
+# ---------------------------------------------------------------- 卡顿诊断
+@app.get("/api/diagnosis")
+async def diagnosis_overview() -> Dict[str, Any]:
+    """从各 worker 的**旁路诊断端口**聚合卡顿状态。
+
+    刻意不与 /api/overview 合并：worker 事件循环阻塞时其主端口会超时拖慢整个
+    overview，而旁路端口在独立线程上，始终能快速返回，调试页因此能在 worker
+    HTTP 接口恢复前就看到卡顿栈。
+    """
+
+    async def collect(wid: str) -> Dict[str, Any]:
+        try:
+            client: httpx.AsyncClient = app.state.http
+            resp = await client.get(
+                worker_diag_url(wid) + "/diag",
+                timeout=httpx.Timeout(2.0, connect=1.0),
+            )
+            resp.raise_for_status()
+            return {"id": wid, "diag": resp.json(), "diag_error": None}
+        except (httpx.HTTPError, ValueError) as exc:
+            # 诊断失联：明确标记未知，绝不展示上一次的陈旧数据冒充当前状态
+            return {"id": wid, "diag": None, "diag_error": f"{type(exc).__name__}: {exc}"}
+
+    workers = await asyncio.gather(*(collect(wid) for wid in WORKER_IDS))
+    return {"server_time": to_iso(utcnow()), "workers": workers}
+
+
+@app.post("/api/workers/{worker_id}/diagnose/{mode}")
+async def diagnose(worker_id: str, mode: str, body: Optional[DiagnoseBody] = None):
+    """触发卡顿诊断。mode: block=3 秒同步阻塞；await=等长异步等待。"""
+    _require_worker(worker_id)
+    if mode not in ("block", "await"):
+        raise HTTPException(400, "mode must be 'block' or 'await'")
+    seconds = body.seconds if body and body.seconds is not None else 3.0
+    client: httpx.AsyncClient = app.state.http
+    try:
+        resp = await client.post(
+            worker_base_url(worker_id) + f"/local/diagnose/{mode}",
+            json={"seconds": seconds},
+            # 同步阻塞模式下 worker 主接口会停 3 秒，超时给到 10 秒
+            timeout=httpx.Timeout(10.0, connect=2.0),
+        )
+        resp.raise_for_status()
+        return {"ok": True, "result": resp.json()}
+    except (httpx.HTTPError, ValueError) as exc:
+        # 阻塞期间请求超时/连接中断是预期现象：前端真正依赖的是旁路诊断接口
+        raise HTTPException(
+            502,
+            f"worker {worker_id} 诊断触发请求未正常返回（阻塞期间属预期）: "
+            f"{type(exc).__name__}: {exc}",
+        )
 
 
 # ---------------------------------------------------------------- 辅助

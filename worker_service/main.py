@@ -10,9 +10,16 @@ from typing import Optional
 
 import httpx
 from fastapi import FastAPI, Query
+from pydantic import BaseModel, Field
 
 from common.timeutil import to_iso, utcnow
 from worker_service import sample_module
+from worker_service.diagnostics import (
+    BLOCK_SECONDS,
+    HEARTBEAT_INTERVAL_SECONDS,
+    LoopMonitor,
+    synchronous_block,
+)
 from worker_service.state import WorkerState
 
 # ---------------------------------------------------------------- 环境配置
@@ -21,6 +28,8 @@ ADMIN_URL = os.getenv("ADMIN_URL", "http://admin:8000").rstrip("/")
 POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "1.0"))
 DATA_DIR = Path(os.getenv("WORKER_DATA_DIR", f".runtime/{WORKER_ID}-data"))
 HEARTBEAT_INTERVAL = float(os.getenv("HEARTBEAT_INTERVAL", "5.0"))
+# 旁路诊断端口（独立线程的 stdlib HTTP 服务，循环阻塞时仍可响应）
+DIAG_PORT = int(os.getenv("DIAG_PORT", "9101"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -33,6 +42,8 @@ ops_logger = logging.getLogger("worker_service")
 
 ring = sample_module.configure()
 state = WorkerState(WORKER_ID, DATA_DIR)
+# 卡顿监控（纯内存；进程重启即重建，旧卡顿栈不会被带过来）
+monitor = LoopMonitor(WORKER_ID, DIAG_PORT)
 
 
 async def poll_config_loop(app: FastAPI) -> None:
@@ -100,26 +111,43 @@ async def heartbeat_loop() -> None:
         await asyncio.sleep(HEARTBEAT_INTERVAL)
 
 
+async def loop_progress_heartbeat() -> None:
+    """0.1s 心跳：只要事件循环还能调度任务，就持续刷新“最近推进时间”。
+
+    同步阻塞循环线程时该任务停摆，监控线程据此在 1 秒后判定卡顿；
+    而 ``await asyncio.sleep`` 期间循环仍在调度，心跳照常，不会误报。
+    """
+    while True:
+        monitor.loop_beat()
+        await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.http = httpx.AsyncClient()
+    # 在事件循环线程内绑定，监控线程才能抓对线程的调用栈；随后启动旁路线程
+    monitor.attach()
+    monitor.start()
     tasks = [
         asyncio.create_task(poll_config_loop(app), name="poll-config"),
         asyncio.create_task(deadline_watchdog_loop(), name="deadline-watchdog"),
         asyncio.create_task(heartbeat_loop(), name="heartbeat"),
+        asyncio.create_task(loop_progress_heartbeat(), name="loop-progress-heartbeat"),
     ]
     ops_logger.info(
-        "worker %s started: admin=%s poll=%.1fs data=%s actual_level=%s deadline=%s",
+        "worker %s started: admin=%s poll=%.1fs data=%s actual_level=%s deadline=%s diag_port=%s",
         WORKER_ID,
         ADMIN_URL,
         POLL_INTERVAL,
         DATA_DIR,
         sample_module.actual_level_name(),
         to_iso(state.debug_deadline),
+        DIAG_PORT,
     )
     try:
         yield
     finally:
+        monitor.stop()
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -136,7 +164,9 @@ async def healthz():
 
 @app.get("/local/state")
 async def get_state():
-    return state.snapshot()
+    snap = state.snapshot()
+    snap["stall_diagnosis"] = monitor.snapshot()
+    return snap
 
 
 @app.get("/local/logs")
@@ -157,3 +187,54 @@ async def write_sample():
     result = sample_module.write_sample_batch(origin="web-console")
     result["worker_id"] = WORKER_ID
     return result
+
+
+# ---------------------------------------------------------------- 卡顿诊断
+class DiagnoseRequest(BaseModel):
+    seconds: float = Field(default=BLOCK_SECONDS, gt=0, le=30.0)
+
+
+@app.post("/local/diagnose/block")
+async def diagnose_block(body: Optional[DiagnoseRequest] = None):
+    """触发 3 秒**同步阻塞**（time.sleep）：整个事件循环停住，应被诊断为卡顿。
+
+    注意：该请求自身也会被阻塞到循环恢复后才能返回；调试页不依赖它的响应，
+    而是通过旁路诊断端口（DIAG_PORT）在循环恢复前就看到状态与调用栈。
+    """
+    seconds = body.seconds if body else BLOCK_SECONDS
+    ops_logger.warning(
+        "%s: diagnose sync block for %.1fs (event loop will stall)", WORKER_ID, seconds
+    )
+    # 故意同步阻塞：在返回前再补一个心跳点，确保恢复瞬间被监控线程识别
+    synchronous_block(seconds)
+    monitor.loop_beat()
+    return {
+        "worker_id": WORKER_ID,
+        "mode": "sync-block",
+        "seconds": seconds,
+        "note": "同步阻塞已结束，事件循环已恢复；请查看旁路诊断中的卡顿栈",
+        "diagnosis": monitor.snapshot(),
+    }
+
+
+@app.post("/local/diagnose/await")
+async def diagnose_await(body: Optional[DiagnoseRequest] = None):
+    """触发等长的**异步等待**（asyncio.sleep）：循环照常调度，不应报卡顿。"""
+    seconds = body.seconds if body else BLOCK_SECONDS
+    ops_logger.info(
+        "%s: diagnose async await for %.1fs (event loop keeps running)", WORKER_ID, seconds
+    )
+    await asyncio.sleep(float(seconds))
+    return {
+        "worker_id": WORKER_ID,
+        "mode": "async-await",
+        "seconds": seconds,
+        "note": "异步等待结束；期间事件循环正常推进，诊断状态应保持 healthy",
+        "diagnosis": monitor.snapshot(),
+    }
+
+
+@app.get("/local/diagnosis")
+async def get_diagnosis():
+    """主端口上的诊断快照（循环阻塞时本接口同样无法响应，属预期）。"""
+    return monitor.snapshot()
